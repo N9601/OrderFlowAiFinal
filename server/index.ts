@@ -8,6 +8,7 @@ import { storage } from "./storage";
 import { pool } from "./db";
 import { shopifyClient, getLegacyStoreShopifyClient } from "./shopify";
 import { attachStoreScope } from "./storeScope";
+import { requireSessionForApi } from "./authGate";
 import {
   getIdleThresholdMin,
   getGraceMin,
@@ -205,6 +206,10 @@ app.use((req, _res, next) => {
 // users whose membership is still being set up.
 // ─────────────────────────────────────────────────────────────────────
 app.use(attachStoreScope);
+
+// Default-deny: every /api route needs a session unless allow-listed
+// (webhooks, public portal, crons, sign-in). See server/authGate.ts.
+app.use(requireSessionForApi);
 
 app.use((req, res, next) => {
   const start = Date.now();

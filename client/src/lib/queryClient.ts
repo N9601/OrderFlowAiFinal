@@ -44,7 +44,7 @@ export function getActiveStoreId(): string | null {
 
 // Small helper so apiRequest and getQueryFn build identical header
 // blocks (just `Cache-Control` differs between read/write).
-function buildHeaders(extra?: Record<string, string>): Record<string, string> {
+export function buildHeaders(extra?: Record<string, string>): Record<string, string> {
   const headers: Record<string, string> = { ...(extra ?? {}) };
   const storeId = getActiveStoreId();
   if (storeId) {

@@ -38,7 +38,7 @@ import { queryClient } from "@/lib/queryClient";
 import { PageLayout } from "@/components/page-layout";
 import { NdrFilter } from "@/components/ndr-filter";
 import { Skeleton } from "@/components/ui/skeleton";
-import { apiRequest } from "@/lib/queryClient";
+import { apiRequest, buildHeaders } from "@/lib/queryClient";
 import { useActiveStore } from "@/hooks/use-store";
 
 interface NdrEvent {
@@ -165,7 +165,9 @@ function ReattemptDeliveryModal({
     }) => {
       const response = await fetch(`/api/ndr/${data.awb}/reattempt`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        // buildHeaders adds X-Active-Store-Id; without it the server fell
+        // back to the oldest store and refused Glow & Me shipments (403).
+        headers: buildHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify(data),
       });
 

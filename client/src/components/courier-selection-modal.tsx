@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { useQuery, useMutation } from "@tanstack/react-query";
-import { queryClient } from "@/lib/queryClient";
+import { queryClient, buildHeaders } from "@/lib/queryClient";
 import {
   Dialog,
   DialogContent,
@@ -304,7 +304,7 @@ export function CourierSelectionModal({
   const { data: couriersData, isLoading, error } = useQuery({
     queryKey: ["/api/orders", orderId, "couriers"],
     queryFn: async () => {
-      const response = await fetch(`/api/orders/${orderId}/couriers`);
+      const response = await fetch(`/api/orders/${orderId}/couriers`, { headers: buildHeaders() });
       if (!response.ok) {
         const error = await response.json();
         throw new Error(error.error || "Failed to fetch couriers");
@@ -322,7 +322,7 @@ export function CourierSelectionModal({
       const userId = localStorage.getItem("userId");
       const response = await fetch(`/api/orders/${orderId}/ship`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: buildHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify({ courierId, userId }),
       });
 

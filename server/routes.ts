@@ -2619,6 +2619,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
   // with a built-up patch object so untouched columns aren't clobbered.
   app.put("/api/meta/config", async (req, res) => {
     try {
+      if (!(await requireSessionUserWith(req, res))) return; // SECURITY: admin-only
       const storeId = req.storeScope?.storeId;
       if (!storeId) {
         return res.status(400).json({ error: "Store scope required" });
@@ -2742,6 +2743,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
   //   - clientName: when the key is present, always replace (incl. "").
   app.put("/api/delhivery/config", async (req, res) => {
     try {
+      if (!(await requireSessionUserWith(req, res))) return; // SECURITY: admin-only
       const storeId = req.storeScope?.storeId;
       if (!storeId) {
         return res.status(400).json({ error: "Store scope required" });
@@ -2884,6 +2886,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
   //   - fromEmail: when the key is present, always replace (incl. "").
   app.put("/api/resend/config", async (req, res) => {
     try {
+      if (!(await requireSessionUserWith(req, res))) return; // SECURITY: admin-only
       const storeId = req.storeScope?.storeId;
       if (!storeId) {
         return res.status(400).json({ error: "Store scope required" });
@@ -2997,6 +3000,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
   // one without re-sending the other.
   app.put("/api/payu/config", async (req, res) => {
     try {
+      if (!(await requireSessionUserWith(req, res))) return; // SECURITY: admin-only
       const storeId = req.storeScope?.storeId;
       if (!storeId) {
         return res.status(400).json({ error: "Store scope required" });
@@ -3984,6 +3988,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
   // Test Shopify connection
   app.post("/api/shopify/credentials/test", async (req, res) => {
     try {
+      if (!(await requireSessionUserWith(req, res))) return; // SECURITY: admin-only
       const credentials = await storage.getShopifyCredentials();
       
       if (!credentials) {
@@ -4038,6 +4043,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
   // Delete Shopify credentials (idempotent - returns 200 even if already deleted)
   app.delete("/api/shopify/credentials", async (req, res) => {
     try {
+      if (!(await requireSessionUserWith(req, res))) return; // SECURITY: admin-only
       const credentials = await storage.getShopifyCredentials();
       
       if (!credentials) {
@@ -6141,24 +6147,57 @@ export async function registerRoutes(app: Express): Promise<Server> {
 
   app.patch("/api/users/:id", async (req, res) => {
     try {
-      // Get currentUserId from body (for admin edits) or default to target user (self-edit)
-      const currentUserId = req.body.currentUserId || req.params.id;
-      
+      // SECURITY: the acting user is the signed-in user, never a body
+      // field. (The old fallback to the target id let an anonymous caller
+      // act as the user they were editing.)
+      const currentUser = await requireSessionUser(req, res);
+      if (!currentUser) return;
+      const currentUserId = currentUser.id;
+
       // Remove currentUserId from body before validation (it's not part of updateUserSchema)
       const { currentUserId: _, ...updateData } = req.body;
 
       const validatedData = updateUserSchema.parse(updateData);
-      
-      // Get current user to check permissions
-      const currentUser = await storage.getUser(currentUserId);
-      if (!currentUser) {
-        return res.status(404).json({ error: "Current user not found" });
-      }
 
       // Check if editing another user (not self)
       if (req.params.id !== currentUserId) {
         if (!canEditProfiles(currentUser)) {
           return res.status(403).json({ error: "You don't have permission to edit user profiles" });
+        }
+      } else if (!canEditProfiles(currentUser)) {
+        // Self-edit without profile-editing rights: only personal details.
+        // Salary, page access, permissions, active flag etc. are set by an
+        // admin. The profile page only ever sends the fields below.
+        const SELF_EDITABLE = new Set([
+          "username",
+          "fullName",
+          "email",
+          "phone",
+          "avatarImage",
+          "presenceStatus",
+        ]);
+        const blocked = Object.keys(validatedData).filter(
+          (k) => (validatedData as any)[k] !== undefined && !SELF_EDITABLE.has(k),
+        );
+        if (blocked.length > 0) {
+          return res.status(403).json({
+            error: `Only an admin can change: ${blocked.join(", ")}`,
+          });
+        }
+      }
+
+      // Changing your OWN admin type or permissions needs full control —
+      // otherwise a partial-control admin could promote themselves.
+      if (req.params.id === currentUserId && !isFullControlAdmin(currentUser)) {
+        const adminTypeChanged =
+          validatedData.adminType !== undefined &&
+          (validatedData.adminType ?? null) !== (currentUser.adminType ?? null);
+        const permissionsChanged =
+          validatedData.permissions !== undefined &&
+          JSON.stringify(validatedData.permissions ?? null) !==
+            JSON.stringify(currentUser.permissions ?? null);
+        if (adminTypeChanged || permissionsChanged) {
+          return res.status(403).json({ error: "Only full control admins can edit admin permissions" });
         }
       }
 
@@ -6450,12 +6489,25 @@ export async function registerRoutes(app: Express): Promise<Server> {
   // Delete user with full cleanup of all foreign key dependencies
   app.delete("/api/users/:id", async (req, res) => {
     try {
+      // SECURITY: admin-only (this endpoint had no auth check at all).
+      const actor = await requireSessionUserWith(req, res);
+      if (!actor) return;
+
       const userId = req.params.id;
+      if (userId === actor.id) {
+        return res.status(400).json({ error: "You cannot delete your own account" });
+      }
 
       // Check if user exists
       const user = await storage.getUser(userId);
       if (!user) {
         return res.status(404).json({ error: "User not found" });
+      }
+
+      // Removing a full-control admin needs full control yourself, so a
+      // partial-control admin can't remove the people above them.
+      if (isFullControlAdmin(user) && !isFullControlAdmin(actor)) {
+        return res.status(403).json({ error: "Only full control admins can remove a full control admin" });
       }
 
       console.log(`Starting cleanup for user ${userId} (${user.email})`);
@@ -10161,11 +10213,14 @@ export async function registerRoutes(app: Express): Promise<Server> {
   // Send user invite
   app.post("/api/invites", async (req, res) => {
     try {
-      const { invitedBy } = req.body;
-      
+      // SECURITY: the inviter is the signed-in user. `invitedBy` in the
+      // body is still sent by the client but ignored — trusting it let
+      // anyone who knew an admin's id mint admin invites.
+      const invitedBy = getSessionUserId(req);
       if (!invitedBy) {
-        return res.status(400).json({ error: "invitedBy is required" });
+        return res.status(401).json({ error: "Authentication required" });
       }
+      req.body.invitedBy = invitedBy;
 
       const validatedData = insertInviteSchema.parse(req.body);
       
@@ -10289,6 +10344,16 @@ export async function registerRoutes(app: Express): Promise<Server> {
   // Update invite permissions (admin type and permissions)
   app.patch("/api/invites/:inviteId/permissions", async (req, res) => {
     try {
+      // SECURITY: only full-control admins may set admin permissions —
+      // the same rule as creating an admin invite in the first place.
+      const actor = await requireSessionUserWith(
+        req,
+        res,
+        canInviteAdmins,
+        "Only full control admins can configure admin invites",
+      );
+      if (!actor) return;
+
       const { inviteId } = req.params;
       const { adminType, permissions } = req.body;
 
@@ -10338,8 +10403,11 @@ export async function registerRoutes(app: Express): Promise<Server> {
   // List pending invites
   app.get("/api/invites", async (req, res) => {
     try {
+      if (!(await requireSessionUserWith(req, res, canInviteTeamMembers))) return;
       const invites = await storage.listPendingInvites();
-      res.json(invites);
+      // SECURITY: never return the invite token — it is the credential
+      // that lets someone create the invited account.
+      res.json(invites.map(({ token: _token, ...rest }) => rest));
     } catch (error) {
       console.error("Error fetching invites:", error);
       res.status(500).json({ error: "Failed to fetch invites" });
@@ -10349,6 +10417,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
   // Test Resend connection
   app.post("/api/test-resend", async (req, res) => {
     try {
+      if (!(await requireSessionUserWith(req, res))) return; // SECURITY: admin-only
       const { toEmail } = req.body;
       
       if (!toEmail) {
@@ -11326,8 +11395,9 @@ export async function registerRoutes(app: Express): Promise<Server> {
   // WEBHOOK ENGINE CRUD
   // ============================================================================
 
-  app.get("/api/webhooks-config", async (_req, res) => {
+  app.get("/api/webhooks-config", async (req, res) => {
     try {
+      if (!(await requireSessionUserWith(req, res))) return; // SECURITY: admin-only
       const allWebhooks = await db.select().from(webhooks).orderBy(desc(webhooks.createdAt));
       res.json(allWebhooks);
     } catch (error) {
@@ -11338,6 +11408,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
 
   app.post("/api/webhooks-config", async (req, res) => {
     try {
+      if (!(await requireSessionUserWith(req, res))) return; // SECURITY: admin-only
       const data = insertWebhookSchema.parse(req.body);
       const [webhook] = await db.insert(webhooks).values(data).returning();
       res.status(201).json(webhook);
@@ -11352,6 +11423,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
 
   app.delete("/api/webhooks-config/:id", async (req, res) => {
     try {
+      if (!(await requireSessionUserWith(req, res))) return; // SECURITY: admin-only
       const id = parseInt(req.params.id);
       if (isNaN(id)) return res.status(400).json({ error: "Invalid webhook ID" });
       await db.delete(webhooks).where(eq(webhooks.id, id));

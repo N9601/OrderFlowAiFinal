@@ -1,4 +1,5 @@
 import { Request, Response } from "express";
+import { timingSafeEqual } from "crypto";
 import { verifyShopifyHmac } from "./shopify";
 import { storage } from "./storage";
 import { OrderAssignmentEngine } from "./assignment";
@@ -63,6 +64,12 @@ async function logInboundShopify(req: Request, source: string): Promise<void> {
   }
 }
 
+function safeEqual(a: string, b: string): boolean {
+  const ab = Buffer.from(a, "utf8");
+  const bb = Buffer.from(b, "utf8");
+  return ab.length === bb.length && timingSafeEqual(ab, bb);
+}
+
 async function verifyWebhookAuth(req: Request): Promise<VerifyResult> {
   // ── Resolve which store sent this webhook. Needed even on the
   // n8n path because we need the storeId to stamp on inserts.
@@ -84,10 +91,23 @@ async function verifyWebhookAuth(req: Request): Promise<VerifyResult> {
     };
   }
 
+  // n8n relay path. A relayed webhook used to be trusted on the
+  // `X-Forwarded-By: n8n` header alone — any caller could set it and
+  // inject fake orders. Now the relay must ALSO send the shared secret
+  // from N8N_RELAY_SECRET in `X-Relay-Secret`. A relay that forwards
+  // Shopify's original body + X-Shopify-Hmac-Sha256 header needs no
+  // secret: it falls through to normal HMAC verification below.
   const forwardedBy = req.get("X-Forwarded-By");
-  if (forwardedBy === "n8n") {
+  const relaySecret = process.env.N8N_RELAY_SECRET;
+  const sentRelaySecret = req.get("X-Relay-Secret");
+  if (
+    forwardedBy === "n8n" &&
+    relaySecret &&
+    sentRelaySecret &&
+    safeEqual(sentRelaySecret, relaySecret)
+  ) {
     console.log(
-      `✓ Webhook received from n8n relay for ${resolved.store.storeUrl} (HMAC verification skipped)`,
+      `✓ Webhook received from n8n relay for ${resolved.store.storeUrl} (relay secret verified)`,
     );
     await logInboundShopify(req, "shopify_n8n");
     return { valid: true, resolved };
