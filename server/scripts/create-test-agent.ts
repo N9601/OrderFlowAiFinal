@@ -1,6 +1,7 @@
 import "dotenv/config";
 import { db } from "../db";
 import { sql } from "drizzle-orm";
+import { hashPassword } from "../auth";
 
 // ─────────────────────────────────────────────────────────────────────
 // Create a dummy agent account for testing smart-presence end to end.
@@ -12,9 +13,10 @@ import { sql } from "drizzle-orm";
 //   3. Watch the smart-presence flow trigger
 //   4. In your normal admin window, go to /team and click Reactivate
 //
-// Password is plaintext per the app's current convention (verified in
-// scripts/create-admin-account.ts and scripts/set-agent-passwords.ts).
-// Don't reuse this account for anything that isn't testing.
+// The password comes from TEST_AGENT_PASSWORD (never hardcoded — this
+// repo may be public) and is stored as a bcrypt hash.
+// Don't reuse this account for anything that isn't testing, and never
+// run this against the production database.
 //
 // Idempotent: if the row already exists we re-activate it and reset
 // the password so a forgotten password between sessions doesn't lock
@@ -27,9 +29,14 @@ import { sql } from "drizzle-orm";
 const EMAIL = "testagent@orderflow.local";
 const USERNAME = "testagent";
 const FULL_NAME = "Test Agent (Smart Presence QA)";
-const PASSWORD = "TestAgent2026!";
+const PASSWORD = process.env.TEST_AGENT_PASSWORD ?? "";
+if (PASSWORD.length < 12) {
+  console.error("[create-test-agent] set TEST_AGENT_PASSWORD (12+ characters) first.");
+  process.exit(1);
+}
 
 async function main() {
+  const passwordHash = await hashPassword(PASSWORD);
   console.log(`[create-test-agent] target: ${EMAIL}`);
 
   const existingRes: any = await db.execute(sql`
@@ -46,11 +53,11 @@ async function main() {
     console.log(
       `  existing row found: id=${existing.id} role=${existing.role} active=${existing.is_active}`,
     );
-    console.log(`  → re-activating, resetting password to "${PASSWORD}"`);
+    console.log(`  → re-activating, resetting password from TEST_AGENT_PASSWORD`);
 
     const upd: any = await db.execute(sql`
       UPDATE users
-         SET password  = ${PASSWORD},
+         SET password  = ${passwordHash},
              role      = 'agent',
              is_active = true,
              updated_at = NOW()
@@ -65,7 +72,7 @@ async function main() {
       INSERT INTO users (username, password, email, full_name, role, is_active, presence_status)
       VALUES (
         ${USERNAME},
-        ${PASSWORD},
+        ${passwordHash},
         ${EMAIL},
         ${FULL_NAME},
         'agent',
@@ -92,7 +99,7 @@ async function main() {
   console.log(`\n────────────────────────────────────────`);
   console.log(`  Test agent ready. Log in with:`);
   console.log(`    email:    ${EMAIL}`);
-  console.log(`    password: ${PASSWORD}`);
+  console.log(`    password: (TEST_AGENT_PASSWORD)`);
   console.log(`────────────────────────────────────────\n`);
 
   process.exit(0);
